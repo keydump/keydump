@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::ValueEnum;
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
 use openssl::pkey::PKey;
 use openssl::rsa::Rsa;
 use openssl::x509::X509;
@@ -419,7 +421,14 @@ fn export_into(
         }
         if write_p12 {
             let p12_path = folder.join("identity.p12");
-            write_pkcs12(&id.key.der, &id.cert.der, p12_pass, &p12_path)?;
+            write_pkcs12(
+                &id.key.der,
+                &id.cert.der,
+                p12_pass,
+                &p12_path,
+                &id.cert.print_name,
+                &id.key.print_name,
+            )?;
             stats.identity_files_written += 1;
         }
         stats.identities_written += 1;
@@ -437,21 +446,86 @@ fn key_der_to_pem(der: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(pkey.private_key_to_pem_pkcs8()?))
 }
 
-fn write_pkcs12(key_der: &[u8], cert_der: &[u8], pass: &str, path: &Path) -> Result<()> {
+fn cert_common_name(cert: &X509) -> Option<String> {
+    let entry = cert.subject_name().entries_by_nid(Nid::COMMONNAME).next()?;
+    let name = sanitize_p12_name(&entry.data().to_string().ok()?);
+    (!name.is_empty()).then_some(name)
+}
+
+/// PKCS#12 `friendlyName` cannot contain interior NUL (passed as a C string).
+fn sanitize_p12_name(name: &str) -> String {
+    name.chars()
+        .filter(|&c| c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Name written into both the certificate and private-key bags.
+///
+/// After Keychain re-import the certificate is labelled from the subject CN.
+/// The private key uses this bag attribute; if it is missing, Keychain Access
+/// shows the key as `<key>`.
+fn p12_friendly_name(cert_print_name: &str, key_print_name: &str, cert: &X509) -> String {
+    for candidate in [
+        cert_common_name(cert).unwrap_or_default(),
+        sanitize_p12_name(cert_print_name),
+        sanitize_p12_name(key_print_name),
+    ] {
+        if !candidate.is_empty() {
+            return candidate;
+        }
+    }
+    "keydump".into()
+}
+
+fn build_pkcs12(
+    pkey: &PKey<openssl::pkey::Private>,
+    cert: &X509,
+    pass: &str,
+    friendly_name: &str,
+) -> Result<openssl::pkcs12::Pkcs12> {
+    // Prefer SHA-1 + 3DES PBE. OpenSSL 3 defaults to AES-256/PBES2, which older
+    // Keychain importers may not fully parse (private key labelled "<key>").
+    let _legacy = openssl::provider::Provider::try_load(None, "legacy", true).ok();
+
+    let mut builder = openssl::pkcs12::Pkcs12::builder();
+    builder.name(friendly_name);
+    builder.pkey(pkey);
+    builder.cert(cert);
+    builder.key_algorithm(Nid::PBE_WITHSHA1AND3_KEY_TRIPLEDES_CBC);
+    builder.cert_algorithm(Nid::PBE_WITHSHA1AND3_KEY_TRIPLEDES_CBC);
+    builder.mac_md(MessageDigest::sha1());
+    match builder.build2(pass) {
+        Ok(p12) => Ok(p12),
+        Err(_) => {
+            let mut builder = openssl::pkcs12::Pkcs12::builder();
+            builder.name(friendly_name);
+            builder.pkey(pkey);
+            builder.cert(cert);
+            builder
+                .build2(pass)
+                .map_err(|e| KdError::Msg(format!("p12 build: {e}")))
+        }
+    }
+}
+
+fn write_pkcs12(
+    key_der: &[u8],
+    cert_der: &[u8],
+    pass: &str,
+    path: &Path,
+    cert_print_name: &str,
+    key_print_name: &str,
+) -> Result<()> {
     let pkey = PKey::private_key_from_der(key_der)
         .or_else(|_| Rsa::private_key_from_der(key_der).and_then(PKey::from_rsa))
         .map_err(|e| KdError::Msg(format!("p12 key parse: {e}")))?;
     let cert =
         X509::from_der(cert_der).map_err(|e| KdError::Msg(format!("p12 cert parse: {e}")))?;
+    let friendly_name = p12_friendly_name(cert_print_name, key_print_name, &cert);
 
-    // openssl crate Pkcs12 builder
-    let mut builder = openssl::pkcs12::Pkcs12::builder();
-    builder.name("keydump");
-    builder.pkey(&pkey);
-    builder.cert(&cert);
-    let p12 = builder
-        .build2(pass)
-        .map_err(|e| KdError::Msg(format!("p12 build: {e}")))?;
+    let p12 = build_pkcs12(&pkey, &cert, pass, &friendly_name)?;
     let der = Zeroizing::new(
         p12.to_der()
             .map_err(|e| KdError::Msg(format!("p12 der: {e}")))?,
@@ -753,6 +827,70 @@ mod tests {
         assert_eq!(stats.cert_files_written, 0);
         assert_eq!(stats.identity_files_written, 1);
         assert_eq!(stats.identities_written, 1);
+    }
+
+    #[test]
+    fn p12_friendly_name_prefers_certificate_cn() {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let cert = X509::from_der(&certificate_for_key(&key)).unwrap();
+
+        let name = p12_friendly_name("cert print name", "key print name", &cert);
+        assert_eq!(name, "keydump test");
+    }
+
+    #[test]
+    fn p12_friendly_name_strips_nul_and_falls_back() {
+        assert_eq!(sanitize_p12_name("  foo\0bar  "), "foobar");
+        assert!(sanitize_p12_name("\0\0").is_empty());
+    }
+
+    #[test]
+    fn exported_p12_uses_certificate_cn_as_friendly_name() {
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let decrypted = Rc::new(DecryptedKey {
+            print_name: "private print name".into(),
+            extractable: 0,
+            der: Zeroizing::new(key.private_key_to_der().unwrap()),
+        });
+        let cert = Rc::new(X509Record {
+            print_name: "cert print name".into(),
+            der: certificate_for_key(&key),
+        });
+        let keys = vec![Rc::clone(&decrypted)];
+        let certs = vec![Rc::clone(&cert)];
+        let identities = vec![MatchedIdentity {
+            key: decrypted,
+            cert,
+        }];
+        let root = TestDir::new();
+
+        export_all(
+            &root.0,
+            &keys,
+            &certs,
+            &identities,
+            OutputFormat::P12,
+            "test password",
+        )
+        .unwrap();
+
+        let identity_dir = fs::read_dir(root.0.join("identities"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let der = fs::read(identity_dir.join("identity.p12")).unwrap();
+        let parsed = openssl::pkcs12::Pkcs12::from_der(&der)
+            .unwrap()
+            .parse2("test password")
+            .unwrap();
+        assert_eq!(
+            parsed.cert.as_ref().and_then(|cert| cert.alias()),
+            Some(b"keydump test" as &[u8])
+        );
     }
 
     #[test]
