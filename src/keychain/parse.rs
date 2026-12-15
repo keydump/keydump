@@ -163,7 +163,6 @@ impl KeychainFile {
             .by_id
             .get(&table_id)
             .ok_or(KdError::TableMissing(table_id))?;
-        let record_count = be_u32(&self.data, abs + 8)? as usize;
         let table_size = be_u32(&self.data, abs)? as usize;
         if table_size < TABLE_HEADER_SIZE {
             return Err(KdError::InvalidKeychain(format!(
@@ -178,46 +177,111 @@ impl KeychainFile {
                 "table {table_id:#x} extends past end of file"
             )));
         }
-        let mut recs = Vec::new();
-        let mut slot = TABLE_HEADER_SIZE;
-        let mut first_record = table_size;
-        while recs.len() < record_count {
-            let slot_end = slot
-                .checked_add(ATOM_SIZE)
-                .ok_or_else(|| KdError::InvalidKeychain("record slot overflow".into()))?;
-            if slot_end > first_record {
-                return Err(KdError::InvalidKeychain(format!(
-                    "table {table_id:#x} declares {record_count} records but only {} offsets exist",
-                    recs.len()
-                )));
-            }
-            let ro = be_u32(&self.data, abs + slot)?;
-            if ro != 0 {
-                let ro_usize = ro as usize;
-                if ro % 4 != 0 || ro_usize < TABLE_HEADER_SIZE || ro_usize >= table_size {
-                    return Err(KdError::InvalidKeychain(format!(
-                        "invalid record offset {ro:#x} in table {table_id:#x}"
-                    )));
-                }
-                first_record = first_record.min(ro_usize);
-                recs.push(ro);
-            }
-            slot = slot_end;
+
+        // Apple TableHeader (28 bytes, big-endian):
+        //   +0x00 TableSize
+        //   +0x04 TableId
+        //   +0x08 RecordCount        (active records)
+        //   +0x0c Records            (offset to first record)
+        //   +0x10 IndexesOffset
+        //   +0x14 FreeListHead       (0 or (slot_offset | 1))
+        //   +0x18 RecordNumbersCount (total slots in RecordNumbers, active + free)
+        let record_count = be_u32(&self.data, abs + 8)? as usize;
+        let records_offset = be_u32(&self.data, abs + 12)? as usize;
+        let free_list_head = be_u32(&self.data, abs + 20)?;
+        let record_numbers_count = be_u32(&self.data, abs + 24)? as usize;
+
+        if record_numbers_count < record_count {
+            return Err(KdError::InvalidKeychain(format!(
+                "table {table_id:#x} declares {record_count} records but only {record_numbers_count} slots"
+            )));
         }
 
-        let mut unique_offsets = HashSet::with_capacity(recs.len());
-        for &record_offset in &recs {
-            if (record_offset as usize) < slot {
-                return Err(KdError::InvalidKeychain(format!(
-                    "record offset {record_offset:#x} overlaps the index in table {table_id:#x}"
-                )));
-            }
-            if !unique_offsets.insert(record_offset) {
-                return Err(KdError::InvalidKeychain(format!(
-                    "duplicate record offset {record_offset:#x} in table {table_id:#x}"
-                )));
-            }
+        let index_len = record_numbers_count
+            .checked_mul(ATOM_SIZE)
+            .ok_or_else(|| KdError::InvalidKeychain("record slot count overflow".into()))?;
+        let index_end = TABLE_HEADER_SIZE
+            .checked_add(index_len)
+            .ok_or_else(|| KdError::InvalidKeychain("record index end overflow".into()))?;
+        if index_end > table_size {
+            return Err(KdError::InvalidKeychain(format!(
+                "table {table_id:#x} record index ({index_end:#x}) exceeds table size ({table_size:#x})"
+            )));
         }
+
+        let records_start = if records_offset == 0 {
+            index_end
+        } else {
+            if records_offset < index_end || records_offset > table_size {
+                return Err(KdError::InvalidKeychain(format!(
+                    "invalid records offset {records_offset:#x} in table {table_id:#x}"
+                )));
+            }
+            records_offset
+        };
+
+        // Deleted slots in RecordNumbers form a singly-linked free list headed
+        // by FreeListHead. Each free-list link stores `(next_slot_offset | 1)`
+        // (odd) and the tail slot stores `0`.
+        let mut free_slots = HashSet::new();
+        let mut free_cur = free_list_head;
+        while free_cur != 0 {
+            if free_cur & 1 == 0 {
+                return Err(KdError::InvalidKeychain(format!(
+                    "invalid free-list link {free_cur:#x} in table {table_id:#x}"
+                )));
+            }
+            let slot_off = (free_cur & !1) as usize;
+            if slot_off % ATOM_SIZE != 0 || slot_off < TABLE_HEADER_SIZE || slot_off >= index_end {
+                return Err(KdError::InvalidKeychain(format!(
+                    "out-of-bounds free-list slot {free_cur:#x} in table {table_id:#x}"
+                )));
+            }
+            if !free_slots.insert(slot_off) {
+                return Err(KdError::InvalidKeychain(format!(
+                    "cycle in free list at slot {slot_off:#x} in table {table_id:#x}"
+                )));
+            }
+            free_cur = be_u32(&self.data, abs + slot_off)?;
+        }
+
+        let mut recs = Vec::with_capacity(record_count);
+        let mut unique_offsets = HashSet::with_capacity(record_count);
+        for i in 0..record_numbers_count {
+            let slot = TABLE_HEADER_SIZE + i * ATOM_SIZE;
+            if free_slots.contains(&slot) {
+                continue;
+            }
+            let ro = be_u32(&self.data, abs + slot)?;
+            if ro == 0 {
+                continue;
+            }
+            let ro_usize = ro as usize;
+            if ro % 4 != 0 || ro_usize < TABLE_HEADER_SIZE || ro_usize >= table_size {
+                return Err(KdError::InvalidKeychain(format!(
+                    "invalid record offset {ro:#x} in table {table_id:#x}"
+                )));
+            }
+            if ro_usize < records_start {
+                return Err(KdError::InvalidKeychain(format!(
+                    "record offset {ro:#x} overlaps the index in table {table_id:#x}"
+                )));
+            }
+            if !unique_offsets.insert(ro) {
+                return Err(KdError::InvalidKeychain(format!(
+                    "duplicate record offset {ro:#x} in table {table_id:#x}"
+                )));
+            }
+            recs.push(ro);
+        }
+
+        if recs.len() != record_count {
+            return Err(KdError::InvalidKeychain(format!(
+                "table {table_id:#x} declares {record_count} records but found {} active offsets",
+                recs.len()
+            )));
+        }
+
         Ok((abs, recs))
     }
 
@@ -423,16 +487,30 @@ mod tests {
         assert!(KeychainFile::parse(data).is_err());
     }
 
-    #[test]
-    fn malformed_record_is_not_silently_discarded() {
-        let table_id = CSSM_DL_DB_RECORD_PRIVATE_KEY;
-        let mut data = vec![0u8; 96];
-        put_u32(&mut data, 0, 96);
-        put_u32(&mut data, 8, 1);
-        put_u32(&mut data, TABLE_HEADER_SIZE, 64);
+    fn synthetic_table_kc(
+        table_id: u32,
+        table_size: usize,
+        record_count: u32,
+        free_list_head: u32,
+        slots: &[u32],
+    ) -> KeychainFile {
+        let mut data = vec![0u8; table_size];
+        put_u32(&mut data, 0, table_size as u32);
+        put_u32(&mut data, 4, table_id);
+        put_u32(&mut data, 8, record_count);
+        put_u32(
+            &mut data,
+            12,
+            (TABLE_HEADER_SIZE + slots.len() * ATOM_SIZE) as u32,
+        );
+        put_u32(&mut data, 20, free_list_head);
+        put_u32(&mut data, 24, slots.len() as u32);
+        for (index, &slot) in slots.iter().enumerate() {
+            put_u32(&mut data, TABLE_HEADER_SIZE + index * ATOM_SIZE, slot);
+        }
         let mut by_id = HashMap::new();
         by_id.insert(table_id, 0);
-        let kc = KeychainFile {
+        KeychainFile {
             data,
             tables: TableIndex {
                 by_id,
@@ -445,39 +523,95 @@ mod tests {
                 iv: [0; 8],
                 base_offset: 0,
             },
-        };
+        }
+    }
 
+    #[test]
+    fn malformed_record_is_not_silently_discarded() {
+        let table_id = CSSM_DL_DB_RECORD_PRIVATE_KEY;
+        let kc = synthetic_table_kc(table_id, 96, 1, 0, &[64]);
+
+        // Table index itself is valid, so failure must come from parsing the record.
+        assert_eq!(kc.table_records(table_id).unwrap(), (0, vec![64]));
         assert!(kc.private_keys().is_err());
     }
 
     #[test]
     fn record_offsets_must_be_unique_and_follow_the_index() {
         let table_id = CSSM_DL_DB_RECORD_PRIVATE_KEY;
-        for offsets in [&[TABLE_HEADER_SIZE as u32][..], &[64, 64][..]] {
-            let mut data = vec![0u8; 96];
-            put_u32(&mut data, 0, 96);
-            put_u32(&mut data, 8, offsets.len() as u32);
-            for (index, offset) in offsets.iter().enumerate() {
-                put_u32(&mut data, TABLE_HEADER_SIZE + index * ATOM_SIZE, *offset);
-            }
-            let mut by_id = HashMap::new();
-            by_id.insert(table_id, 0);
-            let kc = KeychainFile {
-                data,
-                tables: TableIndex {
-                    by_id,
-                    relative: HashMap::new(),
-                },
-                db_blob: DbBlob {
-                    start_crypto: 0,
-                    total_length: 0,
-                    salt: [0; 20],
-                    iv: [0; 8],
-                    base_offset: 0,
-                },
-            };
+        let overlap = synthetic_table_kc(table_id, 96, 1, 0, &[TABLE_HEADER_SIZE as u32]);
+        let err = overlap.private_keys().unwrap_err().to_string();
+        assert!(
+            err.contains("overlaps the index"),
+            "unexpected error: {err}"
+        );
 
-            assert!(kc.private_keys().is_err());
-        }
+        let duplicate = synthetic_table_kc(table_id, 96, 2, 0, &[64, 64]);
+        let err = duplicate.private_keys().unwrap_err().to_string();
+        assert!(
+            err.contains("duplicate record offset"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn table_records_skips_deleted_freelist_chain() {
+        let table_id = CSSM_DL_DB_RECORD_SYMMETRIC_KEY;
+        // 5 slots at 0x1c, 0x20, 0x24, 0x28, 0x2c; records start at 0x30.
+        // Free list: 0x29 (slot 3 @ 0x28) -> 0x21 (slot 1 @ 0x20) -> 0.
+        let kc = synthetic_table_kc(table_id, 0x100, 3, 0x29, &[0x30, 0x0, 0x60, 0x21, 0x90]);
+
+        assert_eq!(
+            kc.table_records(table_id).unwrap(),
+            (0, vec![0x30, 0x60, 0x90])
+        );
+    }
+
+    #[test]
+    fn table_records_handles_empty_table_with_freelist_slot() {
+        let table_id = CSSM_DL_DB_RECORD_SYMMETRIC_KEY;
+        let kc = synthetic_table_kc(table_id, 0x40, 0, 0x1d, &[0x0]);
+
+        assert_eq!(kc.table_records(table_id).unwrap(), (0, Vec::new()));
+    }
+
+    #[test]
+    fn table_records_rejects_malformed_freelist_and_unlinked_odd_offset() {
+        let table_id = CSSM_DL_DB_RECORD_SYMMETRIC_KEY;
+
+        // Odd value in an active slot not linked into FreeListHead.
+        let unlinked_odd = synthetic_table_kc(table_id, 0x100, 2, 0, &[0x30, 0x35]);
+        let err = unlinked_odd
+            .table_records(table_id)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("invalid record offset"),
+            "unexpected error: {err}"
+        );
+
+        // Cycle in free list: 0x1d -> 0x21 -> 0x1d.
+        let cycle = synthetic_table_kc(table_id, 0x100, 0, 0x1d, &[0x21, 0x1d]);
+        let err = cycle.table_records(table_id).unwrap_err().to_string();
+        assert!(
+            err.contains("cycle in free list"),
+            "unexpected error: {err}"
+        );
+
+        // Out-of-bounds free-list slot.
+        let oob = synthetic_table_kc(table_id, 0x100, 0, 0x41, &[0x0]);
+        let err = oob.table_records(table_id).unwrap_err().to_string();
+        assert!(
+            err.contains("out-of-bounds free-list slot"),
+            "unexpected error: {err}"
+        );
+
+        // Even non-zero free-list link.
+        let even_link = synthetic_table_kc(table_id, 0x100, 0, 0x1c, &[0x0]);
+        let err = even_link.table_records(table_id).unwrap_err().to_string();
+        assert!(
+            err.contains("invalid free-list link"),
+            "unexpected error: {err}"
+        );
     }
 }
